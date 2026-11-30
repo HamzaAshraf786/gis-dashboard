@@ -2,6 +2,7 @@ import json
 import math
 
 from django.contrib.gis.db.models.functions import AsGeoJSON
+from django.db import connection
 from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
 from django.http import JsonResponse
 from django.shortcuts import render
@@ -135,6 +136,92 @@ def build_analysis(plots_qs, sector_plots_qs):
 
 def dashboard(request):
     return render(request, "dashboard/dashboard.html")
+
+
+# ---------------------------------------------------------------------------
+# Map layers: computed with RAW SPATIAL SQL in PostGIS
+# ---------------------------------------------------------------------------
+def rows_to_feature_collection(cursor):
+    """Turn cursor rows into GeoJSON. The LAST column must be ST_AsGeoJSON(...)."""
+    columns = [col.name for col in cursor.description]
+    features = []
+    for row in cursor.fetchall():
+        *props, geojson = row
+        features.append({
+            "type": "Feature",
+            "properties": dict(zip(columns[:-1], props)),
+            "geometry": json.loads(geojson),
+        })
+    return {"type": "FeatureCollection", "features": features}
+
+
+SECTORS_SQL = """
+    SELECT
+        sector,
+        COUNT(*)                                          AS plots,
+        ROUND(SUM(area_marla)::numeric, 1)::float         AS area_marla,
+        ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'Possessed') / COUNT(*), 1)::float
+                                                          AS possession_rate,
+        -- Build each sector's outline from its plots:
+        -- 1. ST_Centroid      each plot polygon -> one point
+        -- 2. ST_Collect       all points of the sector -> one multipoint
+        -- 3. ST_ConcaveHull   shrink-wrap the points (0.3 = how tight)
+        -- 4. ST_Transform     degrees (4326) -> metres (UTM 43N, 32643)
+        -- 5. ST_Buffer 20     grow the outline 20 m so edge plots fall inside
+        -- 6. ST_Transform     back to 4326 for Leaflet
+        ST_AsGeoJSON(
+            ST_Transform(
+                ST_Buffer(
+                    ST_Transform(ST_ConcaveHull(ST_Collect(ST_Centroid(geom)), 0.3), 32643),
+                    20
+                ),
+                4326
+            )
+        )                                                 AS geojson
+    FROM dashboard_plot
+    GROUP BY sector
+    ORDER BY sector;
+"""
+
+BUFFER_SQL = """
+    -- geography type => the buffer distance is in METRES, not degrees
+    SELECT
+        100 AS distance_m,
+        ST_AsGeoJSON(ST_Union(ST_Buffer(geom::geography, 100)::geometry)) AS geojson
+    FROM dashboard_boulevard;
+"""
+
+
+_sectors_cache = None
+
+
+def sectors_layer(request):
+    # Sector outlines only change when plots are reloaded, and the hull query
+    # takes a few seconds, so compute it once and keep it in memory.
+    global _sectors_cache
+    if _sectors_cache is None:
+        with connection.cursor() as cursor:
+            cursor.execute(SECTORS_SQL)
+            _sectors_cache = rows_to_feature_collection(cursor)
+    return JsonResponse(_sectors_cache)
+
+
+def boulevards_layer(request):
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT name,
+                   ROUND(ST_Length(geom::geography))::int AS length_m,
+                   ST_AsGeoJSON(geom) AS geojson
+            FROM dashboard_boulevard
+            ORDER BY name;
+        """)
+        return JsonResponse(rows_to_feature_collection(cursor))
+
+
+def buffer_layer(request):
+    with connection.cursor() as cursor:
+        cursor.execute(BUFFER_SQL)
+        return JsonResponse(rows_to_feature_collection(cursor))
 
 
 def sector_analytics(request):

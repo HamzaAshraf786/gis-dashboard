@@ -26,6 +26,9 @@
     .insight { font-size: 14px; line-height: 1.5; margin: 0; }
     .legend { background: #fff; padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.6;
               box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+    .sector-label { background: rgba(0,0,0,.6); color: #fff; border: none; box-shadow: none;
+                    font-weight: 700; font-size: 13px; padding: 2px 8px; }
+    .leaflet-control-layers-overlays label { font-size: 13px; }
     .legend i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; }
   </style>
 </head>
@@ -81,7 +84,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js"></script>
   <script>
     const COLORS = {
       "Possessed": "#22c55e",   // green
@@ -103,8 +105,62 @@
     );
 
     // preferCanvas draws ~2000 polygons on one <canvas> instead of 2000 SVG elements (much faster)
-    const map = L.map("map", { layers: [satellite], preferCanvas: true }).setView([33.516, 73.16], 16);
-    L.control.layers({ "Satellite": satellite, "Streets": streets }).addTo(map);
+    const map = L.map("map", { layers: [satellite], preferCanvas: true }).setView([33.53, 73.157], 16);
+
+    // ---- Overlay layers ----
+    // Each overlay is a long-lived group. On every refresh we clear and refill
+    // the group, so the layer control's checkboxes keep working.
+    const sectorsLayer = L.featureGroup().addTo(map);
+    const boulevardsLayer = L.featureGroup().addTo(map);
+    const bufferLayer = L.featureGroup();              // off by default
+    const opportunitiesLayer = L.featureGroup().addTo(map);
+    const housesByStatus = {};                         // one layer per status
+    Object.keys(COLORS).forEach(status => {
+      housesByStatus[status] = L.featureGroup().addTo(map);
+    });
+
+    const swatch = color => `<i style="display:inline-block;width:10px;height:10px;background:${color};margin-right:4px"></i>`;
+    const overlays = {
+      "Sectors": sectorsLayer,
+      "Boulevards": boulevardsLayer,
+      "100 m Boulevard Buffer": bufferLayer,
+      "High-Value Opportunities": opportunitiesLayer,
+    };
+    Object.entries(housesByStatus).forEach(([status, layer]) => {
+      overlays[`${swatch(COLORS[status])}Houses – ${status}`] = layer;
+    });
+    L.control.layers({ "Satellite": satellite, "Streets": streets }, overlays, { collapsed: false }).addTo(map);
+
+    // ---- Static layers: loaded once from the PostGIS layer endpoints ----
+    async function loadStaticLayers() {
+      const [sectors, boulevards, buffer] = await Promise.all([
+        fetch("/api/layers/sectors/").then(r => r.json()),
+        fetch("/api/layers/boulevards/").then(r => r.json()),
+        fetch("/api/layers/buffer/").then(r => r.json()),
+      ]);
+
+      L.geoJSON(sectors, {
+        style: { color: "#ffffff", weight: 3, dashArray: "8,6", fill: true, fillOpacity: 0.04 },
+        onEachFeature: (f, layer) => {
+          const p = f.properties;
+          layer.bindTooltip(p.sector, { permanent: true, direction: "center", className: "sector-label" });
+          layer.bindPopup(`<b>${p.sector}</b><br>Plots: ${p.plots}<br>Area: ${p.area_marla} marla` +
+                          `<br>Possession rate: ${p.possession_rate}%`);
+        }
+      }).addTo(sectorsLayer);
+
+      L.geoJSON(boulevards, {
+        style: { color: "#facc15", weight: 5 },
+        onEachFeature: (f, layer) => layer.bindTooltip(`${f.properties.name} (${f.properties.length_m} m)`)
+      }).addTo(boulevardsLayer);
+
+      L.geoJSON(buffer, {
+        style: { color: "#facc15", weight: 2, dashArray: "6,6", fillOpacity: 0.12 },
+        interactive: false
+      }).addTo(bufferLayer);
+
+      sectorsLayer.bringToBack();
+    }
 
     // Legend
     const legend = L.control({ position: "bottomleft" });
@@ -112,14 +168,14 @@
       const div = L.DomUtil.create("div", "legend");
       div.innerHTML = Object.entries(COLORS)
         .map(([status, color]) => `<i style="background:${color}"></i>${status}`)
-        .join("<br>") + `<br><i style="background:#facc15"></i>Main Boulevard`;
+        .join("<br>") +
+        `<br><i style="background:#facc15"></i>Boulevard` +
+        `<br><i style="background:none;border:2px dashed #333"></i>Sector boundary` +
+        `<br><i style="background:none;border:3px solid #00e5ff"></i>Opportunity`;
       return div;
     };
     legend.addTo(map);
 
-    let plotLayer = null;
-    let boulevardLayer = null;
-    let bufferLayer = null;
     let chart = null;
     let layersById = {};  // plot_id -> Leaflet layer, so the table can zoom to a plot
 
@@ -175,10 +231,12 @@
     }
 
     function updateMap(data, near) {
-      if (plotLayer) map.removeLayer(plotLayer);
+      // Empty every house layer, then refill each one with its status
+      Object.values(housesByStatus).forEach(layer => layer.clearLayers());
+      opportunitiesLayer.clearLayers();
       layersById = {};
 
-      plotLayer = L.geoJSON(data.geojson, {
+      L.geoJSON(data.geojson, {
         style: f => ({
           fillColor: COLORS[f.properties.status],
           fillOpacity: 0.55,
@@ -194,27 +252,24 @@
             `<br>Distance to boulevard: ${p.distance_m} m` +
             `<br><small>Footprint source: ${p.source}</small>`
           );
+          housesByStatus[p.status]?.addLayer(layer);
         }
-      }).addTo(map);
+      });
 
-      if (!boulevardLayer) {
-        boulevardLayer = L.geoJSON(data.boulevards, {
-          style: { color: "#facc15", weight: 5 },
-          onEachFeature: (f, layer) => layer.bindTooltip(f.properties.name)
-        }).addTo(map);
-      }
+      // Highlight the high-value opportunities with a thick cyan outline
+      const oppIds = new Set(data.analysis.opportunities.map(o => o.plot_id));
+      const oppFeatures = data.geojson.features.filter(f => oppIds.has(f.properties.plot_id));
+      L.geoJSON({ type: "FeatureCollection", features: oppFeatures }, {
+        style: { color: "#00e5ff", weight: 4, fill: false },
+        interactive: false
+      }).addTo(opportunitiesLayer);
 
-      // Bonus: 100 m buffer drawn with Turf.js while the checkbox is ticked
-      if (bufferLayer) { map.removeLayer(bufferLayer); bufferLayer = null; }
-      if (near) {
-        const buffered = turf.buffer(data.boulevards, 100, { units: "meters" });
-        bufferLayer = L.geoJSON(buffered, {
-          style: { color: "#facc15", weight: 2, dashArray: "6,6", fillOpacity: 0.1 }
-        }).addTo(map);
-      }
+      // Ticking "Within 100m" also switches the buffer layer on
+      if (near) map.addLayer(bufferLayer);
 
-      if (plotLayer.getLayers().length) {
-        map.fitBounds(plotLayer.getBounds(), { padding: [20, 20] });
+      const all = L.featureGroup(Object.values(layersById));
+      if (all.getLayers().length) {
+        map.fitBounds(all.getBounds(), { padding: [20, 20] });
       }
     }
 
@@ -280,7 +335,10 @@
     document.getElementById("sector").addEventListener("change", loadData);
     document.getElementById("statusFilter").addEventListener("change", loadData);
     document.getElementById("nearBlvd").addEventListener("change", loadData);
-    document.addEventListener("DOMContentLoaded", loadData);
+    document.addEventListener("DOMContentLoaded", () => {
+      loadStaticLayers().catch(err => console.error("Layer load failed", err));
+      loadData();
+    });
   </script>
 </body>
 </html>
