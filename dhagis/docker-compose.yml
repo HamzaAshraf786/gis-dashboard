@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dhagis}
+      POSTGRES_USER: ${POSTGRES_USER:-dhagis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dhagis_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dhagis} -d ${POSTGRES_DB:-dhagis}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build: .
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py load_geojson &&
+             python manage.py runserver 0.0.0.0:8000"
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    environment:
+      DJANGO_DEBUG: "True"
+      POSTGRES_DB: ${POSTGRES_DB:-dhagis}
+      POSTGRES_USER: ${POSTGRES_USER:-dhagis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dhagis_pass}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

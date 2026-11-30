@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>DHA Phase 2 – Plot Analytics</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; display: flex; height: 100vh; }
+    #map { flex: 2; }
+    #panel { flex: 1; min-width: 360px; padding: 20px; background: #f6f7f9; overflow-y: auto; }
+    h2 { margin-top: 0; }
+    h3 { margin: 24px 0 8px; font-size: 15px; }
+    .filters label { display: block; margin-bottom: 12px; }
+    .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 16px 0; }
+    .card { background: #fff; border-radius: 8px; padding: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+    .kpi .value { font-size: 26px; font-weight: 700; }
+    .kpi .label { color: #666; font-size: 13px; }
+    .chart-box { height: 260px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #eee; }
+    th { color: #666; font-weight: 600; }
+    tbody tr.clickable { cursor: pointer; }
+    tbody tr.clickable:hover { background: #f0f4ff; }
+    .note { font-size: 12px; color: #666; margin: -8px 0 16px; line-height: 1.4; }
+    .insight { font-size: 14px; line-height: 1.5; margin: 0; }
+    .legend { background: #fff; padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.6;
+              box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+    .legend i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div id="panel">
+    <h2>DHA Phase 2 Dashboard</h2>
+    <p class="note" id="dataNote"></p>
+
+    <div class="filters">
+      <label>Sector
+        <select id="sector">
+          <option value="">All Sectors</option>
+        </select>
+      </label>
+      <label>Status
+        <select id="statusFilter">
+          <option value="">All Statuses</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="nearBlvd"> Within 100m of Boulevard</label>
+    </div>
+
+    <div class="kpis">
+      <div class="card kpi"><div class="value" id="kpiCount">–</div><div class="label">Total Plots</div></div>
+      <div class="card kpi"><div class="value" id="kpiArea">–</div><div class="label">Total Area (Marla)</div></div>
+      <div class="card kpi"><div class="value" id="kpiDev">–</div><div class="label">Possession Rate</div></div>
+      <div class="card kpi"><div class="value" id="kpiVacant">–</div><div class="label">Unpossessed Area (Marla)</div></div>
+    </div>
+
+    <div class="card chart-box"><canvas id="statusChart"></canvas></div>
+
+    <h3>Analysis</h3>
+    <div class="card"><p class="insight" id="insight">–</p></div>
+
+    <h3>Possession by Sector</h3>
+    <div class="card">
+      <table>
+        <thead><tr><th>Sector</th><th>Plots</th><th>Possessed</th></tr></thead>
+        <tbody id="sectorTable"></tbody>
+      </table>
+    </div>
+
+    <h3>High-Value Opportunities <small style="color:#666;font-weight:400">(unpossessed, ≥10 marla, ≤100m from boulevard)</small></h3>
+    <div class="card">
+      <table>
+        <thead><tr><th>Plot</th><th>Sector</th><th>Category</th><th>Marla</th><th>Dist.</th></tr></thead>
+        <tbody id="oppTable"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js"></script>
+  <script>
+    const COLORS = {
+      "Possessed": "#22c55e",   // green
+      "Unpossessed": "#ef4444", // red
+      "Purchased": "#3b82f6",   // blue
+      "Litigation": "#f97316",  // orange
+      "Hold": "#eab308",        // yellow
+      "Mutated": "#a855f7"      // purple
+    };
+
+    // ---- Map with real satellite imagery ----
+    const satellite = L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      { maxZoom: 19, attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics" }
+    );
+    const streets = L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+      { maxZoom: 19, attribution: "Tiles &copy; Esri" }
+    );
+
+    // preferCanvas draws ~2000 polygons on one <canvas> instead of 2000 SVG elements (much faster)
+    const map = L.map("map", { layers: [satellite], preferCanvas: true }).setView([33.516, 73.16], 16);
+    L.control.layers({ "Satellite": satellite, "Streets": streets }).addTo(map);
+
+    // Legend
+    const legend = L.control({ position: "bottomleft" });
+    legend.onAdd = () => {
+      const div = L.DomUtil.create("div", "legend");
+      div.innerHTML = Object.entries(COLORS)
+        .map(([status, color]) => `<i style="background:${color}"></i>${status}`)
+        .join("<br>") + `<br><i style="background:#facc15"></i>Main Boulevard`;
+      return div;
+    };
+    legend.addTo(map);
+
+    let plotLayer = null;
+    let boulevardLayer = null;
+    let bufferLayer = null;
+    let chart = null;
+    let layersById = {};  // plot_id -> Leaflet layer, so the table can zoom to a plot
+
+    // ---- Fetch data from Django ----
+    async function loadData() {
+      const params = new URLSearchParams();
+      const sector = document.getElementById("sector").value;
+      const status = document.getElementById("statusFilter").value;
+      const near = document.getElementById("nearBlvd").checked;
+      if (sector) params.set("sector", sector);
+      if (status) params.set("status", status);
+      if (near) params.set("near_boulevard", "true");
+
+      try {
+        const res = await fetch(`/api/sector-analytics/?${params}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        fillDropdowns(data.sectors, data.statuses);
+        showDataNote(data.data_source);
+        updateKpis(data.kpis, data.analysis);
+        updateMap(data, near);
+        updateChart(data.chart);
+        updateAnalysis(data.analysis);
+      } catch (err) {
+        console.error(err);
+        alert("Failed to load data: " + err.message);
+      }
+    }
+
+    let dropdownsFilled = false;
+    function fillDropdowns(sectors, statuses) {
+      if (dropdownsFilled) return;  // only on the first load
+      const sectorSelect = document.getElementById("sector");
+      sectors.forEach(name => sectorSelect.add(new Option(name, name)));
+      const statusSelect = document.getElementById("statusFilter");
+      (statuses || Object.keys(COLORS)).forEach(s => statusSelect.add(new Option(s, s)));
+      dropdownsFilled = true;
+    }
+
+    function showDataNote(source) {
+      document.getElementById("dataNote").innerHTML = source === "postgis"
+        ? "Powered by <b>GeoDjango + PostGIS</b> (SRID 4326 geometries, UTM 32643 distances). " +
+          "Footprints are real (Overture Maps); <b>DHA plot statuses are simulated</b>."
+        : "Showing <b>mock data</b>. Run <code>python manage.py load_geojson</code> for PostGIS plots.";
+    }
+
+    function updateKpis(kpis, analysis) {
+      document.getElementById("kpiCount").textContent = kpis.total_plots;
+      document.getElementById("kpiArea").textContent = kpis.total_area_marla;
+      document.getElementById("kpiDev").textContent = analysis.possession_rate + "%";
+      document.getElementById("kpiVacant").textContent = analysis.unpossessed_area_marla;
+    }
+
+    function updateMap(data, near) {
+      if (plotLayer) map.removeLayer(plotLayer);
+      layersById = {};
+
+      plotLayer = L.geoJSON(data.geojson, {
+        style: f => ({
+          fillColor: COLORS[f.properties.status],
+          fillOpacity: 0.55,
+          color: "#ffffff",                               // white outline shows up on imagery
+          weight: f.properties.area_marla > 10 ? 2 : 0.6  // bonus: thicker border for > 10 marla
+        }),
+        onEachFeature: (f, layer) => {
+          const p = f.properties;
+          layersById[p.plot_id] = layer;
+          layer.bindPopup(
+            `<b>${p.plot_id}</b> (${p.sector})<br>Category: ${p.category}` +
+            `<br>Area: ${p.area_marla} Marla<br>Status: ${p.status}` +
+            `<br>Distance to boulevard: ${p.distance_m} m` +
+            `<br><small>Footprint source: ${p.source}</small>`
+          );
+        }
+      }).addTo(map);
+
+      if (!boulevardLayer) {
+        boulevardLayer = L.geoJSON(data.boulevards, {
+          style: { color: "#facc15", weight: 5 },
+          onEachFeature: (f, layer) => layer.bindTooltip(f.properties.name)
+        }).addTo(map);
+      }
+
+      // Bonus: 100 m buffer drawn with Turf.js while the checkbox is ticked
+      if (bufferLayer) { map.removeLayer(bufferLayer); bufferLayer = null; }
+      if (near) {
+        const buffered = turf.buffer(data.boulevards, 100, { units: "meters" });
+        bufferLayer = L.geoJSON(buffered, {
+          style: { color: "#facc15", weight: 2, dashArray: "6,6", fillOpacity: 0.1 }
+        }).addTo(map);
+      }
+
+      if (plotLayer.getLayers().length) {
+        map.fitBounds(plotLayer.getBounds(), { padding: [20, 20] });
+      }
+    }
+
+    function updateChart(counts) {
+      const labels = Object.keys(counts);
+      const values = Object.values(counts);
+
+      if (!chart) {
+        chart = new Chart(document.getElementById("statusChart"), {
+          type: "doughnut",
+          data: { labels, datasets: [{ data: values, backgroundColor: labels.map(l => COLORS[l]) }] },
+          options: {
+            maintainAspectRatio: false,
+            plugins: { title: { display: true, text: "Plots by Status" } }
+          }
+        });
+      } else {
+        chart.data.datasets[0].data = values;
+        chart.update();
+      }
+    }
+
+    function updateAnalysis(a) {
+      // Plain-language summary
+      const nf = a.near_vs_far;
+      const res = a.by_category.Residential, com = a.by_category.Commercial;
+      let text = `<b>${a.possession_rate}%</b> of the selected plots are possessed, with ` +
+                 `<b>${a.unpossessed_area_marla} marla</b> still unpossessed.<br>` +
+                 `Residential: ${res.possession_rate}% possessed (${res.count} plots) · ` +
+                 `Commercial: ${com.possession_rate}% possessed (${com.count} plots).<br>`;
+      if (nf.near.count && nf.far.count) {
+        const diff = (nf.near.possession_rate - nf.far.possession_rate).toFixed(1);
+        text += `Plots near the boulevard are <b>${nf.near.possession_rate}%</b> possessed vs ` +
+                `<b>${nf.far.possession_rate}%</b> further away (${diff > 0 ? "+" : ""}${diff} pts).<br>`;
+      }
+      text += `<b>${a.opportunity_count}</b> high-value unpossessed plot(s) found near the boulevard` +
+              (a.opportunity_count > a.opportunities.length ? ` (top ${a.opportunities.length} listed below).` : ".");
+      document.getElementById("insight").innerHTML = text;
+
+      // Sector table
+      document.getElementById("sectorTable").innerHTML = Object.entries(a.by_sector)
+        .map(([sec, s]) => `<tr><td>${sec}</td><td>${s.count}</td><td>${s.possession_rate}%</td></tr>`)
+        .join("") || `<tr><td colspan="3">No plots</td></tr>`;
+
+      // Opportunities table: click a row to zoom to that plot
+      const tbody = document.getElementById("oppTable");
+      tbody.innerHTML = a.opportunities
+        .map(o => `<tr class="clickable" data-id="${o.plot_id}"><td>${o.plot_id}</td><td>${o.sector}</td>` +
+                  `<td>${o.category}</td><td>${o.area_marla}</td><td>${o.distance_m} m</td></tr>`)
+        .join("") || `<tr><td colspan="5">None for this filter</td></tr>`;
+
+      tbody.querySelectorAll("tr.clickable").forEach(row => {
+        row.addEventListener("click", () => {
+          const layer = layersById[row.dataset.id];
+          if (!layer) return;
+          map.fitBounds(layer.getBounds(), { maxZoom: 19 });
+          layer.openPopup();
+        });
+      });
+    }
+
+    // ---- Events ----
+    document.getElementById("sector").addEventListener("change", loadData);
+    document.getElementById("statusFilter").addEventListener("change", loadData);
+    document.getElementById("nearBlvd").addEventListener("change", loadData);
+    document.addEventListener("DOMContentLoaded", loadData);
+  </script>
+</body>
+</html>
