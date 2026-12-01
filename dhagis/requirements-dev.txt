@@ -1,0 +1,3 @@
+-r requirements.txt
+# only needed for `manage.py fetch_real_data` (Overture Maps download)
+duckdb>=1.1

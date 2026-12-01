@@ -21,12 +21,17 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-r!_t=6j__^_ksoiaco3%#vo3!zz4x-85)%2=hr5-$34ev7=gg^'
+SECRET_KEY = os.environ.get(
+    'DJANGO_SECRET_KEY',
+    'django-insecure-r!_t=6j__^_ksoiaco3%#vo3!zz4x-85)%2=hr5-$34ev7=gg^',  # local dev only
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get("DJANGO_DEBUG", "True").lower() == "true"
 
-ALLOWED_HOSTS = ["*"] if DEBUG else []
+ALLOWED_HOSTS = ["*"] if DEBUG else [
+    h.strip() for h in os.environ.get('DJANGO_ALLOWED_HOSTS', '.vercel.app,localhost,127.0.0.1').split(',') if h.strip()
+]
 
 
 # Application definition
@@ -86,6 +91,22 @@ DATABASES = {
     }
 }
 
+# On Vercel (Neon / Supabase) the connection comes as one DATABASE_URL:
+#   postgresql://user:password@host/dbname?sslmode=require
+_database_url = os.environ.get('DATABASE_URL')
+if _database_url:
+    from urllib.parse import parse_qsl, unquote, urlparse
+
+    _u = urlparse(_database_url)
+    DATABASES['default'].update({
+        'NAME': _u.path.lstrip('/'),
+        'USER': unquote(_u.username or ''),
+        'PASSWORD': unquote(_u.password or ''),
+        'HOST': _u.hostname,
+        'PORT': str(_u.port or 5432),
+        'OPTIONS': dict(parse_qsl(_u.query)),
+    })
+
 # Windows GDAL/GEOS auto-configuration for GeoDjango (checks OSGeo4W and PostGIS Bundle)
 if os.name == 'nt':
     for _gis_bin in (
@@ -113,6 +134,25 @@ if os.name == 'nt':
                 if _gdal_data.exists():
                     os.environ.setdefault('GDAL_DATA', str(_gdal_data))
                 break
+
+
+# Linux / Vercel: no system GDAL/GEOS, so use the copies bundled inside the
+# rasterio (GDAL) and shapely (GEOS) pip wheels.
+if os.name != 'nt' and 'GDAL_LIBRARY_PATH' not in globals():
+    import site
+    import sysconfig
+
+    _site_dirs = {sysconfig.get_paths()['purelib'], *site.getsitepackages()}
+    for _sp in map(Path, _site_dirs):
+        _gdal = sorted(_sp.glob('rasterio.libs/libgdal*.so*'))
+        _geos = sorted(_sp.glob('shapely.libs/libgeos_c*.so*'))
+        if _gdal and _geos:
+            GDAL_LIBRARY_PATH = str(_gdal[0])
+            GEOS_LIBRARY_PATH = str(_geos[0])
+            for _env, _sub in (('PROJ_DATA', 'proj_data'), ('GDAL_DATA', 'gdal_data')):
+                if (_sp / 'rasterio' / _sub).exists():
+                    os.environ.setdefault(_env, str(_sp / 'rasterio' / _sub))
+            break
 
 
 # Password validation

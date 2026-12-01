@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "dhagis/wsgi.py": {
+      "maxDuration": 30,
+      "excludeFiles": "{myenv/**,**/__pycache__/**,dashboard/data/**,*.md}"
+    }
+  }
+}
