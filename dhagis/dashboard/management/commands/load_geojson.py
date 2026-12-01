@@ -23,15 +23,8 @@ PLOTS_FILE = DATA_DIR / "plots.geojson"
 BOULEVARDS_FILE = DATA_DIR / "boulevards.geojson"
 UTM_SRID = 32643  # WGS 84 / UTM zone 43N (Islamabad)
 
-DHA_STATUSES = [
-    PlotStatus.POSSESSED,
-    PlotStatus.UNPOSSESSED,
-    PlotStatus.PURCHASED,
-    PlotStatus.LITIGATION,
-    PlotStatus.HOLD,
-    PlotStatus.MUTATED,
-]
-DHA_STATUS_WEIGHTS = [40, 20, 15, 6, 7, 12]
+DHA_STATUSES = [PlotStatus.CONSTRUCTED, PlotStatus.UNDER_CONSTRUCTION, PlotStatus.VACANT]
+DHA_STATUS_WEIGHTS = [64, 21, 15]
 VALID_STATUSES = set(DHA_STATUSES)
 
 

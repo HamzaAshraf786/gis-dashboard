@@ -97,8 +97,8 @@ class Command(BaseCommand):
             # Seeded from the building id so it stays the same every run.
             rng = random.Random(zlib.crc32(bid.encode()))
             status = rng.choices(
-                ["Possessed", "Unpossessed", "Purchased", "Litigation", "Hold", "Mutated"],
-                weights=[40, 20, 15, 6, 7, 12],
+                ["Constructed", "Under Construction", "Vacant"],
+                weights=[51, 22, 27],
             )[0]
 
             features.append({

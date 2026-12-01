@@ -1,10 +1,12 @@
+import csv
 import json
 import math
 
 from django.contrib.gis.db.models.functions import AsGeoJSON
+from django.contrib.gis.geos import GEOSGeometry
 from django.db import connection
 from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 
 from .models import Boulevard, Plot, PlotStatus
@@ -14,12 +16,9 @@ M_PER_DEG_LAT = 110_540
 M_PER_DEG_LON = 111_320 * math.cos(math.radians(ORIGIN_LAT))
 
 STATUS_ORDER = [
-    PlotStatus.POSSESSED,
-    PlotStatus.UNPOSSESSED,
-    PlotStatus.PURCHASED,
-    PlotStatus.LITIGATION,
-    PlotStatus.HOLD,
-    PlotStatus.MUTATED,
+    PlotStatus.CONSTRUCTED,
+    PlotStatus.UNDER_CONSTRUCTION,
+    PlotStatus.VACANT,
 ]
 
 
@@ -38,13 +37,13 @@ def build_analysis(plots_qs, sector_plots_qs):
     """Compute dashboard KPIs and breakdowns using SQL aggregations in PostGIS."""
     totals = plots_qs.aggregate(
         total=Count("id"),
-        possessed=Count("id", filter=Q(status=PlotStatus.POSSESSED)),
+        built=Count("id", filter=Q(status=PlotStatus.CONSTRUCTED)),
         total_area=Sum("area_marla"),
-        unpossessed_area=Sum("area_marla", filter=Q(status=PlotStatus.UNPOSSESSED)),
+        vacant_area=Sum("area_marla", filter=Q(status=PlotStatus.VACANT)),
     )
 
     total_count = totals["total"] or 0
-    possessed_count = totals["possessed"] or 0
+    built_count = totals["built"] or 0
 
     area_by_status = {s: 0.0 for s in STATUS_ORDER}
     for row in plots_qs.values("status").annotate(area=Sum("area_marla")):
@@ -54,14 +53,14 @@ def build_analysis(plots_qs, sector_plots_qs):
     by_category = {}
     cat_rows = plots_qs.values("category").annotate(
         count=Count("id"),
-        possessed=Count("id", filter=Q(status=PlotStatus.POSSESSED)),
+        built=Count("id", filter=Q(status=PlotStatus.CONSTRUCTED)),
     )
     cat_map = {r["category"]: r for r in cat_rows}
     for cat in ("Residential", "Commercial"):
-        row = cat_map.get(cat, {"count": 0, "possessed": 0})
+        row = cat_map.get(cat, {"count": 0, "built": 0})
         by_category[cat] = {
             "count": row["count"],
-            "possession_rate": pct(row["possessed"], row["count"]),
+            "built_rate": pct(row["built"], row["count"]),
         }
 
     by_sector = {}
@@ -69,30 +68,30 @@ def build_analysis(plots_qs, sector_plots_qs):
         plots_qs.values("sector")
         .annotate(
             count=Count("id"),
-            possessed=Count("id", filter=Q(status=PlotStatus.POSSESSED)),
+            built=Count("id", filter=Q(status=PlotStatus.CONSTRUCTED)),
         )
         .order_by("sector")
     )
     for row in sec_rows:
         by_sector[row["sector"]] = {
             "count": row["count"],
-            "possession_rate": pct(row["possessed"], row["count"]),
+            "built_rate": pct(row["built"], row["count"]),
         }
 
     near_far = sector_plots_qs.aggregate(
         near_count=Count("id", filter=Q(distance_m__lte=100)),
-        near_possessed=Count(
-            "id", filter=Q(distance_m__lte=100, status=PlotStatus.POSSESSED)
+        near_built=Count(
+            "id", filter=Q(distance_m__lte=100, status=PlotStatus.CONSTRUCTED)
         ),
         far_count=Count("id", filter=Q(distance_m__gt=100)),
-        far_possessed=Count(
-            "id", filter=Q(distance_m__gt=100, status=PlotStatus.POSSESSED)
+        far_built=Count(
+            "id", filter=Q(distance_m__gt=100, status=PlotStatus.CONSTRUCTED)
         ),
     )
 
     opportunities_qs = (
         plots_qs.filter(
-            status=PlotStatus.UNPOSSESSED, area_marla__gte=10, distance_m__lte=100
+            status=PlotStatus.VACANT, area_marla__gte=10, distance_m__lte=100
         )
         .annotate(
             is_commercial=Case(
@@ -105,22 +104,22 @@ def build_analysis(plots_qs, sector_plots_qs):
     )
 
     return {
-        "possession_rate": pct(possessed_count, total_count),
-        "unpossessed_area_marla": round(totals["unpossessed_area"] or 0.0, 1),
+        "built_rate": pct(built_count, total_count),
+        "vacant_area_marla": round(totals["vacant_area"] or 0.0, 1),
         "area_by_status": area_by_status,
         "by_category": by_category,
         "by_sector": by_sector,
         "near_vs_far": {
             "near": {
                 "count": near_far["near_count"] or 0,
-                "possession_rate": pct(
-                    near_far["near_possessed"] or 0, near_far["near_count"] or 0
+                "built_rate": pct(
+                    near_far["near_built"] or 0, near_far["near_count"] or 0
                 ),
             },
             "far": {
                 "count": near_far["far_count"] or 0,
-                "possession_rate": pct(
-                    near_far["far_possessed"] or 0, near_far["far_count"] or 0
+                "built_rate": pct(
+                    near_far["far_built"] or 0, near_far["far_count"] or 0
                 ),
             },
         },
@@ -160,8 +159,8 @@ SECTORS_SQL = """
         sector,
         COUNT(*)                                          AS plots,
         ROUND(SUM(area_marla)::numeric, 1)::float         AS area_marla,
-        ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'Possessed') / COUNT(*), 1)::float
-                                                          AS possession_rate,
+        ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'Constructed') / COUNT(*), 1)::float
+                                                          AS built_rate,
         -- Build each sector's outline from its plots:
         -- 1. ST_Centroid      each plot polygon -> one point
         -- 2. ST_Collect       all points of the sector -> one multipoint
@@ -224,19 +223,94 @@ def buffer_layer(request):
         return JsonResponse(rows_to_feature_collection(cursor))
 
 
-def sector_analytics(request):
-    sector = request.GET.get("sector")
-    status_filter = request.GET.get("status")
-    near_boulevard = request.GET.get("near_boulevard", "false").lower() == "true"
-
+def filter_plots(request):
+    """Apply the dashboard filters (?sector=&status=&near_boulevard=true).
+    Returns (filtered plots, same plots before the 100 m filter)."""
     plots_qs = Plot.objects.all()
-    if sector:
-        plots_qs = plots_qs.filter(sector=sector)
-    if status_filter:
-        plots_qs = plots_qs.filter(status=status_filter)
+    if request.GET.get("sector"):
+        plots_qs = plots_qs.filter(sector=request.GET["sector"])
+    if request.GET.get("status"):
+        plots_qs = plots_qs.filter(status=request.GET["status"])
     sector_plots_qs = plots_qs
-    if near_boulevard:
+    if request.GET.get("near_boulevard", "false").lower() == "true":
         plots_qs = plots_qs.filter(distance_m__lte=100)
+    return plots_qs, sector_plots_qs
+
+
+# ---------------------------------------------------------------------------
+# Button 1: draw an area on the map -> statistics for the plots inside it
+# ---------------------------------------------------------------------------
+def area_analysis(request):
+    # The browser sends the drawn polygon as GeoJSON text: ?geojson={...}
+    try:
+        area = GEOSGeometry(request.GET["geojson"], srid=4326)
+    except Exception:  # missing or invalid GeoJSON
+        return JsonResponse({"error": "send ?geojson=<polygon>"}, status=400)
+
+    # Spatial filter: plots that touch/overlap the drawn polygon
+    plots_qs = Plot.objects.filter(geom__intersects=area)
+
+    by_status = {s: 0 for s in STATUS_ORDER}
+    for row in plots_qs.values("status").annotate(n=Count("id")):
+        by_status[row["status"]] = row["n"]
+    totals = plots_qs.aggregate(plots=Count("id"), area_marla=Sum("area_marla"))
+
+    # Size of the drawn area in m²: let PostGIS transform to UTM 43N (metres) and measure
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT ST_Area(ST_Transform(ST_GeomFromEWKT(%s), 32643))", [area.ewkt])
+        drawn_area_m2 = cursor.fetchone()[0]
+
+    return JsonResponse({
+        "drawn_area_m2": round(drawn_area_m2),
+        "plots": totals["plots"],
+        "plot_area_marla": round(totals["area_marla"] or 0, 1),
+        "by_status": by_status,
+        "built_rate": pct(by_status[PlotStatus.CONSTRUCTED], totals["plots"]),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Button 2: click the map -> nearest boulevard (KNN) and the plot at that point
+# ---------------------------------------------------------------------------
+NEAREST_SQL = """
+    WITH pt AS (SELECT ST_SetSRID(ST_MakePoint(%s, %s), 4326) AS geom)  -- (lon, lat)
+    SELECT
+        b.name,
+        ROUND(ST_Distance(ST_Transform(b.geom, 32643), ST_Transform(pt.geom, 32643)))::int AS distance_m,
+        (SELECT plot_id FROM dashboard_plot p WHERE ST_Contains(p.geom, pt.geom) LIMIT 1) AS plot_id
+    FROM dashboard_boulevard b, pt
+    ORDER BY b.geom <-> pt.geom      -- <-> = nearest first (uses the spatial index)
+    LIMIT 1;
+"""
+
+
+def nearest_boulevard(request):
+    try:
+        lat, lon = float(request.GET["lat"]), float(request.GET["lon"])
+    except (KeyError, ValueError):
+        return JsonResponse({"error": "send ?lat=&lon="}, status=400)
+    with connection.cursor() as cursor:
+        cursor.execute(NEAREST_SQL, [lon, lat])   # parameters, never f-strings (SQL injection)
+        name, distance_m, plot_id = cursor.fetchone()
+    return JsonResponse({"boulevard": name, "distance_m": distance_m, "plot_id": plot_id})
+
+
+# ---------------------------------------------------------------------------
+# Button 3: export the currently filtered plots as CSV (opens in Excel)
+# ---------------------------------------------------------------------------
+def export_csv(request):
+    plots_qs, _ = filter_plots(request)
+    fields = ["plot_id", "sector", "category", "status", "area_marla", "distance_m"]
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = 'attachment; filename="plots.csv"'
+    writer = csv.writer(response)
+    writer.writerow(fields)
+    writer.writerows(plots_qs.values_list(*fields))
+    return response
+
+
+def sector_analytics(request):
+    plots_qs, sector_plots_qs = filter_plots(request)
 
     status_counts = {s: 0 for s in STATUS_ORDER}
     for row in plots_qs.values("status").annotate(count=Count("id")):

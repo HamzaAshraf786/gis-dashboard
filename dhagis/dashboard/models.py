@@ -15,12 +15,9 @@ class Boulevard(models.Model):
 
 
 class PlotStatus(models.TextChoices):
-    POSSESSED = "Possessed", "Possessed"
-    UNPOSSESSED = "Unpossessed", "Unpossessed"
-    PURCHASED = "Purchased", "Purchased"
-    LITIGATION = "Litigation", "Litigation"
-    HOLD = "Hold", "Hold"
-    MUTATED = "Mutated", "Mutated"
+    CONSTRUCTED = "Constructed", "Constructed"
+    UNDER_CONSTRUCTION = "Under Construction", "Under Construction"
+    VACANT = "Vacant", "Vacant"
 
 
 class Plot(models.Model):
@@ -34,7 +31,7 @@ class Plot(models.Model):
     status = models.CharField(
         max_length=32,
         choices=PlotStatus.choices,
-        default=PlotStatus.UNPOSSESSED,
+        default=PlotStatus.VACANT,
         db_index=True,
     )
     area_marla = models.FloatField()
