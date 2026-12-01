@@ -1,6 +1,6 @@
 Django>=5.1,<6.2
 psycopg[binary]>=3.2
 shapely>=2.0
-# rasterio is only here because its Linux wheel bundles libgdal,
+# pyogrio is only here because its Linux wheel bundles a self-contained libgdal,
 # which GeoDjango needs on Vercel (no system GDAL there).
-rasterio>=1.4
+pyogrio>=0.10

@@ -137,20 +137,20 @@ if os.name == 'nt':
 
 
 # Linux / Vercel: no system GDAL/GEOS, so use the copies bundled inside the
-# rasterio (GDAL) and shapely (GEOS) pip wheels.
+# pyogrio (GDAL) and shapely (GEOS) pip wheels.
 if os.name != 'nt' and 'GDAL_LIBRARY_PATH' not in globals():
     import sys
 
     # Vercel installs packages into /var/task/_vendor (on sys.path), not site-packages.
     for _sp in map(Path, sys.path):
-        _gdal = sorted(_sp.glob('rasterio.libs/libgdal*.so*'))
+        _gdal = sorted(_sp.glob('pyogrio.libs/libgdal*.so*'))
         _geos = sorted(_sp.glob('shapely.libs/libgeos_c*.so*'))
         if _gdal and _geos:
             GDAL_LIBRARY_PATH = str(_gdal[0])
             GEOS_LIBRARY_PATH = str(_geos[0])
             for _env, _sub in (('PROJ_DATA', 'proj_data'), ('GDAL_DATA', 'gdal_data')):
-                if (_sp / 'rasterio' / _sub).exists():
-                    os.environ.setdefault(_env, str(_sp / 'rasterio' / _sub))
+                if (_sp / 'pyogrio' / _sub).exists():
+                    os.environ.setdefault(_env, str(_sp / 'pyogrio' / _sub))
             break
 
 
