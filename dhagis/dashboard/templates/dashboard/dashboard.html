@@ -60,9 +60,10 @@
 
     <h3>Analysis Tools</h3>
     <div class="tools">
-      <button id="btnDraw">✏️ Draw area</button>
-      <button id="btnNearest">📍 Nearest boulevard</button>
-      <button id="btnExport">⬇️ Export CSV</button>
+      <button id="btnDraw">Draw area</button>
+      <button id="btnNearest">Nearest boulevard</button>
+      <button id="btnExport">Export CSV</button>
+      <button id="btnClear">Clear all</button>
     </div>
     <div class="card" id="toolResult" hidden></div>
 
@@ -388,6 +389,17 @@
       if (status) params.set("status", status);
       if (document.getElementById("nearBlvd").checked) params.set("near_boulevard", "true");
       window.location = `/api/export.csv?${params}`;
+    };
+
+    // Clear all: remove drawings and tool results (filters stay as they are)
+    document.getElementById("btnClear").onclick = () => {
+      drawPolygon.disable();
+      drawnLayer.clearLayers();
+      map.closePopup();
+      picking = false;
+      btnNearest.classList.remove("active");
+      document.getElementById("map").classList.remove("picking");
+      toolResult.hidden = true;
     };
 
     // ---- Events ----
